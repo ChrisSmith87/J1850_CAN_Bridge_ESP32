@@ -21,8 +21,8 @@
 #define MOSI_PIN  23
 
 // ---------------- Options ----------------
-#define SNIFF_ENABLE   0   // 1 = print frames seen on the bus
-#define SNIFF_UPDATES  0   // 1 = also print changed payloads (noisy); 0 = only NEW frames
+#define SNIFF_ENABLE   1   // 1 = print frames seen on the bus
+#define SNIFF_UPDATES  1   // 1 = also print changed payloads (noisy); 0 = only NEW frames
 #define RAW_DEBUG      0   // 1 = print every raw "status/data" pair (find the real status codes)
 // ---- CAN output to the AIM MXG ----
 #define CAN_TX_PIN     GPIO_NUM_17   // TX2 pin, to transceiver TXD (D). (ESP32-WROVER/PSRAM boards cannot use GPIO16/17)
@@ -100,7 +100,7 @@ const uint8_t DP_STEER = 0xA1;   // EBCM DPID 40: steering angle?
 const uint8_t DP_BRAKE = 0xA2;   // EBCM DPID 41: brake pressure sensor voltage (byte F)
 const uint8_t DP_OIL   = 0xA3;   // cluster DPID 12: oil temp? (byte B - 40)
 const uint8_t DP_TRANS = 0xA4;   // PCM Mode 22 PID 1940: trans fluid temp (raw - 40 = C, probable)
-const uint8_t DP_OILP  = 0xA5;   // PCM Mode 22 PID 115C: oil pressure (raw, scale UNKNOWN; about 25 = 0 psi)
+const uint8_t DP_OILP  = 0xA5;   // PCM Mode 22 PID 115C: oil pressure, kPa = raw * 4.326 - 110.313
 #if J1850_RPM
   #define POLL_CORE PID_RPM, PID_SPD, PID_TPS, PID_RPM, PID_SPD, PID_TPS, PID_RPM, PID_CLT   // RPM x3, speed x2, TPS x2, coolant x1 per 8
 #else
@@ -131,6 +131,8 @@ uint8_t  oilA = 0, oilB = 0; uint32_t oilMs = 0;
 uint16_t fuelRaw = 0; uint32_t fuelMs = 0;   // aggregate fuel level candidate: broadcast A8 83 10 13 <hi> <lo>, scale UNKNOWN
 float    battV = 0;    uint32_t battMs = 0;   // from broadcast A8 73 60 08 (16-bit / 100), verified against the dash
 uint8_t  dpRaw[6][6] = {{0}}; uint8_t dpRawLen[6] = {0, 0, 0, 0, 0, 0}; uint32_t dpSeen[6] = {0, 0, 0, 0, 0, 0};
+// Oil pressure: kPa = raw * 4.326 - 110.313 (given by you; raw 25 = about 0 kPa)
+inline float oilKpa(uint8_t raw) { return raw * 4.326f - 110.313f; }
 uint8_t  transRaw = 0, oilPRaw = 0; uint32_t transMs = 0, oilPMs = 0;   // Mode 22 values, raw   // last raw bytes of each $2A item
 uint32_t canSent = 0, canFail = 0;
 uint16_t speedKph = 0; uint32_t spdMs = 0;
@@ -605,7 +607,7 @@ void canTask() {
 
   // Powertrain frame, ID CAN_ID_POWERTRAIN, 8 bytes, same rate:
   //   byte 0  Trans fluid temp   raw - 40 = deg C (probable, unverified)
-  //   byte 1  Oil pressure       raw value from the PCM; scale UNKNOWN (about 25 = 0 psi, 98 at warm idle reading)
+  //   byte 1  Oil pressure       raw value from the PCM; kPa = raw * 4.326 - 110.313 (slightly negative near 0: clamp in RaceStudio)
   //   byte 2  Valid flags        bit0 trans temp, bit1 oil pressure, bit2 steering (1 = fresh)
   //   bytes 3-4 Steering angle   signed 16-bit big-endian, raw x 0.25 = degrees ($2A DPID 40 bytes E-F; left negative,
   //                              right positive if you turned left first in the test; about +-486 at full lock)
@@ -725,7 +727,7 @@ void printStatus() {
   Serial.printf("   2A?: wheels FL FR RL RR %s | brake %s | steer %s | oil %s\n", wh, br, stc, oil);
 
   // Third line: the raw data bytes (A B C D E F) of each item, so unknown fields can be worked out from what changes.
-  char tb[24], ob[16], fb[12];
+  char tb[24], ob[40], fb[12];
   char raw[4][24];
   for (uint8_t k = 0; k < 4; k++) {
     raw[k][0] = 0;
@@ -738,7 +740,7 @@ void printStatus() {
   Serial.printf("   fuel raw %s\n", (fuelMs && now - fuelMs < BATT_HOLD_MS) ? (snprintf(fb, sizeof(fb), "%u", fuelRaw), fb) : "--");
   Serial.printf("   M22: trans %s | oil pressure %s\n",
                 (transMs && now - transMs < 5000) ? (snprintf(tb, sizeof(tb), "%dC (raw %u)", (int)transRaw - 40, transRaw), tb) : "--",
-                (oilPMs && now - oilPMs < 2000) ? (snprintf(ob, sizeof(ob), "raw %u", oilPRaw), ob) : "--");
+                (oilPMs && now - oilPMs < 2000) ? (snprintf(ob, sizeof(ob), "%.0f kPa (%.0f psi) raw %u", oilKpa(oilPRaw), oilKpa(oilPRaw) * 0.145038f, oilPRaw), ob) : "--");
   Serial.printf("   raw: wheel %s| steer %s| brake %s| oil %s\n", raw[0], raw[1], raw[2], raw[3]);
 #endif
 }
