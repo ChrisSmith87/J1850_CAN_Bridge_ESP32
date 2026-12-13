@@ -21,8 +21,8 @@
 #define MOSI_PIN  23
 
 // ---------------- Options ----------------
-#define SNIFF_ENABLE   1   // 1 = print frames seen on the bus
-#define SNIFF_UPDATES  1   // 1 = also print changed payloads (noisy); 0 = only NEW frames
+#define SNIFF_ENABLE   0   // 1 = print frames seen on the bus
+#define SNIFF_UPDATES  0   // 1 = also print changed payloads (noisy); 0 = only NEW frames
 #define RAW_DEBUG      0   // 1 = print every raw "status/data" pair (find the real status codes)
 // ---- CAN output to the AIM MXG ----
 #define CAN_TX_PIN     GPIO_NUM_17   // TX2 pin, to transceiver TXD (D). (ESP32-WROVER/PSRAM boards cannot use GPIO16/17)
@@ -128,7 +128,8 @@ uint8_t  wheelRaw[4] = {0, 0, 0, 0}; uint32_t wheelMs = 0;
 float    brakeV = 0;   uint32_t brakeMs = 0;
 int16_t  steerCD = 0, steerEF = 0; uint8_t steerRaw[6] = {0, 0, 0, 0, 0, 0}; uint32_t steerMs = 0;
 uint8_t  oilA = 0, oilB = 0; uint32_t oilMs = 0;
-float    battV = 0;    uint32_t battMs = 0;   // from broadcast A8 73 60 08 (16-bit / 100), UNVERIFIED scale
+uint16_t fuelRaw = 0; uint32_t fuelMs = 0;   // aggregate fuel level candidate: broadcast A8 83 10 13 <hi> <lo>, scale UNKNOWN
+float    battV = 0;    uint32_t battMs = 0;   // from broadcast A8 73 60 08 (16-bit / 100), verified against the dash
 uint8_t  dpRaw[6][6] = {{0}}; uint8_t dpRawLen[6] = {0, 0, 0, 0, 0, 0}; uint32_t dpSeen[6] = {0, 0, 0, 0, 0, 0};
 uint8_t  transRaw = 0, oilPRaw = 0; uint32_t transMs = 0, oilPMs = 0;   // Mode 22 values, raw   // last raw bytes of each $2A item
 uint32_t canSent = 0, canFail = 0;
@@ -216,6 +217,12 @@ void decodeDpid(uint8_t module, uint8_t dpid, const uint8_t *d, uint8_t n) {
 
 // ---------------- Frame handling ----------------
 void handleFrame(const uint8_t *f, uint8_t n) {
+  // Fuel level candidate (seen rising 3257 -> 6742 during a 10.03 gal fill): A8 83 10 13 <hi> <lo>
+  for (uint8_t i = 0; i + 5 < n; i++) {
+    if (f[i] == 0xA8 && f[i + 1] == 0x83 && f[i + 2] == 0x10 && f[i + 3] == 0x13) {
+      fuelRaw = ((uint16_t)f[i + 4] << 8) | f[i + 5]; fuelMs = millis();
+    }
+  }
   // Battery voltage broadcast: A8 73 60 08 <hi> <lo>, volts = 16-bit / 100 (sanity-limited to 6-18 V)
   for (uint8_t i = 0; i + 5 < n; i++) {
     if (f[i] == 0xA8 && f[i + 1] == 0x73 && f[i + 2] == 0x60 && f[i + 3] == 0x08) {
@@ -578,8 +585,8 @@ void canTask() {
   // Chassis frame, ID CAN_ID_CHASSIS, 8 bytes, same rate:
   //   bytes 0-3  Wheel speed FL FR RL RR  unsigned 8-bit each   raw (table says /3.6 = mph; scale UNVERIFIED)
   //   byte  4    Brake pedal              unsigned 8-bit        raw x 0.5 = % (0 % at rest, 90 % at max pedal voltage)
-  //   byte  5    Engine oil temp          unsigned 8-bit        raw - 40 = deg C (UNVERIFIED)
-  //   byte  6    Battery voltage          unsigned 8-bit        raw x 0.1 = V (UNVERIFIED)
+  //   byte  5    Engine oil temp          unsigned 8-bit        raw - 40 = deg C (verified against the dash)
+  //   byte  6    Battery voltage          unsigned 8-bit        raw x 0.1 = V (verified against the dash)
   //   byte  7    Valid flags              bit0 wheels, bit1 brake, bit2 oil, bit3 battery (1 = fresh)
   bool vW = wheelMs && now - wheelMs < 2000;
   bool vB = brakeMs && now - brakeMs < 2000;
@@ -599,8 +606,12 @@ void canTask() {
   // Powertrain frame, ID CAN_ID_POWERTRAIN, 8 bytes, same rate:
   //   byte 0  Trans fluid temp   raw - 40 = deg C (probable, unverified)
   //   byte 1  Oil pressure       raw value from the PCM; scale UNKNOWN (about 25 = 0 psi, 98 at warm idle reading)
-  //   byte 2  Valid flags        bit0 trans temp, bit1 oil pressure (1 = fresh)
-  //   bytes 3-7 reserved (0)
+  //   byte 2  Valid flags        bit0 trans temp, bit1 oil pressure, bit2 steering (1 = fresh)
+  //   bytes 3-4 Steering angle   signed 16-bit big-endian, raw x 0.25 = degrees ($2A DPID 40 bytes E-F; left negative,
+  //                              right positive if you turned left first in the test; about +-486 at full lock)
+  //   bytes 5-6 Fuel level       unsigned 16-bit big-endian raw (aggregate candidate; scale UNKNOWN, rose 3257 -> 6742 over a
+  //                              10.03 gal fill). Held for BATT_HOLD_MS because the broadcast is event driven.
+  //   byte  7   Valid flags 2    bit0 fuel level (1 = held value present)
   bool vTr = transMs && now - transMs < 5000;
   bool vOP = oilPMs && now - oilPMs < 2000;
   twai_message_t pt = {};
@@ -608,7 +619,15 @@ void canTask() {
   pt.data_length_code = 8;
   pt.data[0] = vTr ? transRaw : 0;
   pt.data[1] = vOP ? oilPRaw : 0;
-  pt.data[2] = (vTr ? 1 : 0) | (vOP ? 2 : 0);
+  bool vSt = steerMs && now - steerMs < 2000;
+  int16_t st = vSt ? steerEF : 0;
+  pt.data[2] = (vTr ? 1 : 0) | (vOP ? 2 : 0) | (vSt ? 4 : 0);
+  bool vF = fuelMs && now - fuelMs < BATT_HOLD_MS;
+  pt.data[5] = vF ? (fuelRaw >> 8) : 0;
+  pt.data[6] = vF ? (fuelRaw & 0xFF) : 0;
+  pt.data[7] = vF ? 1 : 0;
+  pt.data[3] = (uint8_t)((uint16_t)st >> 8);
+  pt.data[4] = (uint8_t)((uint16_t)st & 0xFF);
   if (twai_transmit(&pt, 0) == ESP_OK) canSent++; else canFail++;
 
 }
@@ -706,7 +725,7 @@ void printStatus() {
   Serial.printf("   2A?: wheels FL FR RL RR %s | brake %s | steer %s | oil %s\n", wh, br, stc, oil);
 
   // Third line: the raw data bytes (A B C D E F) of each item, so unknown fields can be worked out from what changes.
-  char tb[24], ob[16];
+  char tb[24], ob[16], fb[12];
   char raw[4][24];
   for (uint8_t k = 0; k < 4; k++) {
     raw[k][0] = 0;
@@ -716,6 +735,7 @@ void printStatus() {
       snprintf(raw[k], sizeof(raw[k]), "--");
     }
   }
+  Serial.printf("   fuel raw %s\n", (fuelMs && now - fuelMs < BATT_HOLD_MS) ? (snprintf(fb, sizeof(fb), "%u", fuelRaw), fb) : "--");
   Serial.printf("   M22: trans %s | oil pressure %s\n",
                 (transMs && now - transMs < 5000) ? (snprintf(tb, sizeof(tb), "%dC (raw %u)", (int)transRaw - 40, transRaw), tb) : "--",
                 (oilPMs && now - oilPMs < 2000) ? (snprintf(ob, sizeof(ob), "raw %u", oilPRaw), ob) : "--");
